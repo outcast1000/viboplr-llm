@@ -68,6 +68,23 @@ function makeHost(opts = {}) {
           return { ok: true };
         },
       };
+  // App 1.0.127+: the shared suggestions. A fake getPrompt with the host's
+  // contract: args object, or a composer message after the lead (null once
+  // the message no longer starts with it).
+  if (assistantHost && opts.hostPrompts) {
+    assistantHost.listPrompts = async () => opts.hostPrompts;
+    assistantHost.getPrompt = async (name, input) => {
+      record("host.getPrompt", [name, input]);
+      const p = opts.hostPrompts.find((x) => x.name === name);
+      if (!p) throw new Error(`Unknown prompt "${name}"`);
+      if (typeof input === "string") {
+        if (!p.lead || !input.toLowerCase().startsWith(p.lead.trim().toLowerCase())) return null;
+        const rest = input.slice(p.lead.trim().length).trim();
+        return rest ? `FULL ${name}: ${rest}` : null;
+      }
+      return `FULL ${name}`;
+    };
+  }
 
   const api = {
     appVersion: "1.0.85",

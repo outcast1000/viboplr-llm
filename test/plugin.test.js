@@ -547,6 +547,85 @@ test("a 0.1.x single API key moves to the provider its endpoint belongs to", asy
   assert.equal(settingsView(host).find((n) => n.label === "Provider").value, "openai");
 });
 
+const HOST_PROMPTS = [
+  { name: "fix_names", title: "Fix an artist's names", description: "d", arguments: [{ name: "artist", description: "a", required: true }], lead: "Fix the names of " },
+  { name: "tag_library", title: "Tag the library", description: "d", arguments: [] },
+];
+
+test("on an app with shared suggestions the empty chat shows them; an older app keeps the quick prompts", async () => {
+  const chatOf = (h) => h.ui.views.assistant.children.find((n) => n.type === "chat");
+  const { host } = await activated({ hostPrompts: HOST_PROMPTS });
+  assert.deepEqual(chatOf(host).empty.suggestions, [
+    { label: "Fix an artist's names", prefill: "Fix the names of ", data: { prompt: "fix_names" } },
+    { label: "Tag the library", action: "prompt", data: { prompt: "tag_library" } },
+  ]);
+  const old = (await activated()).host;
+  assert.ok(chatOf(old).empty.suggestions.every((s) => s.action === "quick"));
+});
+
+test("a suggestion with no argument sends the app's prompt; the transcript shows its title", async () => {
+  const { host } = await activated({ hostPrompts: HOST_PROMPTS, modelReplies: [{ content: "On it.", tool_calls: [] }] });
+  host.ui.actions.prompt({ prompt: "tag_library" });
+  await flush();
+  const sent = host.modelRequests[0].messages;
+  assert.equal(sent[sent.length - 1].content, "FULL tag_library");
+  const chat = host.ui.views.assistant.children.find((n) => n.type === "chat");
+  assert.equal(chat.messages[0].text, "Tag the library");
+});
+
+test("a message finished after a suggestion's lead sends the full prompt; a rewritten one goes out as typed", async () => {
+  const { host } = await activated({
+    hostPrompts: HOST_PROMPTS,
+    modelReplies: [{ content: "Looking.", tool_calls: [] }, { content: "Sure.", tool_calls: [] }],
+  });
+  host.ui.actions.send({ query: "Fix the names of Björk", suggestion: { prompt: "fix_names" } });
+  await flush();
+  let sent = host.modelRequests[0].messages;
+  assert.equal(sent[sent.length - 1].content, "FULL fix_names: Björk");
+  const chat = host.ui.views.assistant.children.find((n) => n.type === "chat");
+  assert.equal(chat.messages[0].text, "Fix the names of Björk");
+
+  host.ui.actions.send({ query: "Rename ABBA please", suggestion: { prompt: "fix_names" } });
+  await flush();
+  sent = host.modelRequests[1].messages;
+  assert.equal(sent[sent.length - 1].content, "Rename ABBA please");
+});
+
+test("a second click while a suggestion is being read is ignored, not raced", async () => {
+  const { host } = await activated({ hostPrompts: HOST_PROMPTS, modelReplies: [{ content: "On it.", tool_calls: [] }] });
+  host.ui.actions.prompt({ prompt: "tag_library" });
+  host.ui.actions.prompt({ prompt: "tag_library" });
+  host.ui.actions.send({ query: "something else" });
+  await flush();
+  assert.equal(host.calls.filter((c) => c.name === "host.getPrompt").length, 1);
+  assert.equal(host.modelRequests.length, 1);
+  const chat = host.ui.views.assistant.children.find((n) => n.type === "chat");
+  assert.deepEqual(chat.messages.filter((m) => m.role === "user").map((m) => m.text), ["Tag the library"]);
+});
+
+test("the bare lead of a suggestion is not sent", async () => {
+  const { host } = await activated({ hostPrompts: HOST_PROMPTS });
+  host.ui.actions.send({ query: "Fix the names of", suggestion: { prompt: "fix_names" } });
+  await flush();
+  assert.equal(host.modelRequests.length, 0);
+});
+
+test("the view draws before the app's suggestions arrive, and swaps them in when they do", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const plugin = loadPlugin();
+  const host = makeHost({ storage: { settings: { model: "qwen3:14b" } }, hostTools: HOST_TOOLS, hostPrompts: HOST_PROMPTS });
+  const list = host.api.assistant.host.listPrompts;
+  host.api.assistant.host.listPrompts = async () => { await gate; return list(); };
+  await plugin.activate(host.api);
+  await flush();
+  const chatOf = () => host.ui.views.assistant.children.find((n) => n.type === "chat");
+  assert.ok(chatOf().empty.suggestions.every((s) => s.action === "quick"));
+  release();
+  await flush();
+  assert.equal(chatOf().empty.suggestions[0].prefill, "Fix the names of ");
+});
+
 test("a context-menu errand opens the view and starts its own conversation", async () => {
   const { host } = await activated({ modelReplies: [{ content: "Here's what I found.", tool_calls: [] }] });
   host.menus["upgrade"]({ kind: "multi-track", trackIds: [4, 5] });

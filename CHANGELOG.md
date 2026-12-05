@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.4.1
+- Suggestions: on Viboplr 1.0.127 or newer, the empty chat offers the app's own ready-made requests — the same list Claude gets over MCP: top tracks of an artist, fix an artist's names, tag the library, upgrade the playing track, start a radio station, forgotten favorites, cue cards, and "what can you do?". One that needs a name ("Fix the names of …") puts its start in the message box for you to finish; the rest send at once, and the chat shows what you picked rather than the full instructions the model gets. Older apps keep the four quick prompts.
+
 ## v0.4.0
 - **"Find missing tracks…" is gone from the album menu.** You can still ask the assistant for an album's missing tracks in the chat.
 

@@ -477,7 +477,8 @@ function promptForMenu(actionId, target) {
   }
 }
 
-/** Quick prompts on the empty chat. */
+/** Quick prompts on the empty chat — on apps without the shared suggestions
+ *  (api.assistant.host.listPrompts, Viboplr 1.0.127+). */
 var QUICK_PROMPTS = [
   { id: "q-mood", feature: "chat", label: "Play something for a mood", text: "Play me something mellow for a rainy Sunday, from my library — about an hour, nothing I've played this week." },
   { id: "q-forgotten", feature: "chat", label: "Liked but forgotten", text: "Which songs did I like but haven't played in a long time? Show me the top 15." },
@@ -527,6 +528,73 @@ var unsubs = [];
 
 function hostTools() {
   return api && api.assistant && api.assistant.host ? api.assistant.host : null;
+}
+
+// The app's ready-made requests — the same list Claude gets over MCP — shown
+// as the empty chat's suggestions. Null until loaded, and on an app without
+// them (QUICK_PROMPTS then).
+var hostPrompts = null;
+// A suggestion is being read from the app (getPrompt), before its turn starts
+// and sets ui.busy. New sends wait it out, or a quick second click would race it.
+var promptPending = false;
+
+function hostPromptByName(name) {
+  return (hostPrompts || []).filter(function (x) { return x.name === name; })[0] || null;
+}
+
+/** Nothing can start a turn while one runs or a suggestion is being read. */
+function canStartTurn() {
+  return !ui.busy && !promptPending;
+}
+
+function loadHostPrompts() {
+  var host = hostTools();
+  if (!host || typeof host.listPrompts !== "function" || typeof host.getPrompt !== "function") return Promise.resolve();
+  return Promise.resolve()
+    .then(function () { return host.listPrompts(); })
+    .then(function (list) {
+      hostPrompts = Array.isArray(list) && list.length ? list : null;
+    }, function (e) {
+      if (api) api.log("error", "Failed to load the app's suggestions: " + errorText(e));
+    });
+}
+
+/** The empty chat's chips. A prompt that needs an argument ("Fix the names
+ *  of …") fills the composer with its lead for the user to finish; the rest
+ *  send at once. */
+function chatSuggestions() {
+  if (!hostPrompts) {
+    return QUICK_PROMPTS.map(function (q) { return { label: q.label, action: "quick", data: { id: q.id } }; });
+  }
+  return hostPrompts.map(function (p) {
+    return p.lead
+      ? { label: p.title, prefill: p.lead, data: { prompt: p.name } }
+      : { label: p.title, action: "prompt", data: { prompt: p.name } };
+  });
+}
+
+/**
+ * Send one of the app's prompts. `input` is its arguments, or the message the
+ * user finished after the prompt's lead; the transcript shows `shown` (what
+ * the user picked or typed), the model gets the prompt's full text. A message
+ * the user rewrote past the lead goes out as typed.
+ */
+function sendHostPrompt(name, input, shown) {
+  var host = hostTools();
+  promptPending = true;
+  return Promise.resolve()
+    .then(function () { return host.getPrompt(name, input); })
+    .then(function (text) {
+      promptPending = false;
+      if (!api) return; // deactivated meanwhile
+      if (text) sendMessage(text, "chat", shown);
+      else sendMessage(shown);
+    }, function (e) {
+      promptPending = false;
+      if (!api) return;
+      api.log("error", "Failed to read the suggestion \"" + name + "\": " + errorText(e));
+      sendMessage(shown);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -822,7 +890,9 @@ function settlePending(approved) {
   render();
 }
 
-function sendMessage(text, featureId) {
+/** `shown`, when given, is what the transcript shows in place of `text` (a
+ *  suggestion's full prompt is long; the user sees what they picked). */
+function sendMessage(text, featureId, shown) {
   var msg = String(text || "").trim();
   if (!msg || ui.busy) return;
   if (featureId && featureId !== conversationFeature && conversation.length) {
@@ -831,7 +901,7 @@ function sendMessage(text, featureId) {
   }
   if (featureId) conversationFeature = featureId;
   var feature = FEATURES[conversationFeature] || FEATURES.chat;
-  pushTranscript(message("user", msg));
+  pushTranscript(message("user", String(shown || "").trim() || msg));
   var turn = message("assistant", "");
   turn.steps = [];
   pushTranscript(turn);
@@ -1034,7 +1104,7 @@ function chatNode() {
     empty: {
       title: "What are we listening to?",
       subtitle: "Ask for music in plain words, or start with one of these. Nothing changes until you approve it.",
-      suggestions: QUICK_PROMPTS.map(function (q) { return { label: q.label, action: "quick", data: { id: q.id } }; }),
+      suggestions: chatSuggestions(),
     },
     notice: notice,
     status: ui.busy && !ui.pending ? { label: working ? "Working…" : "Thinking…", since: ui.busySince } : null,
@@ -1196,7 +1266,7 @@ function render() {
 
 // api.ui.onAction is keyed by action id, so every id the view emits is listed.
 var VIEW_ACTIONS = [
-  "tab", "tab:settings", "send", "quick", "approve", "approve-all", "ask-again", "deny", "stop", "new-chat",
+  "tab", "tab:settings", "send", "quick", "prompt", "approve", "approve-all", "ask-again", "deny", "stop", "new-chat",
   "set-provider", "set-baseUrl", "set-apiKey", "set-workspaceId", "connect", "set-model", "set-fastModel", "set-maxSteps",
   "set-modelFilter", "set-freeOnly",
 ];
@@ -1211,10 +1281,28 @@ function onViewAction(actionId, data) {
     ui.tab = "settings";
     refreshModels();
   } else if (actionId === "send") {
-    sendMessage(d.query || d.value);
+    var query = String(d.query || d.value || "");
+    if (!canStartTurn()) return;
+    // A message the user finished after a suggestion's lead (the host names
+    // the suggestion while the draft still starts with it).
+    var picked = d.suggestion && hostPromptByName(d.suggestion.prompt);
+    if (picked) {
+      // The lead alone ("Fix the names of") asks for something the user
+      // hasn't typed yet; the app keeps Send off for it, this covers the rest.
+      if (picked.lead && query.trim().toLowerCase() === picked.lead.trim().toLowerCase()) return;
+      sendHostPrompt(picked.name, query, query);
+    } else {
+      sendMessage(query);
+    }
+  } else if (actionId === "prompt") {
+    var p = hostPromptByName(d.prompt);
+    if (p && canStartTurn()) {
+      resetConversation();
+      sendHostPrompt(p.name, {}, p.title);
+    }
   } else if (actionId === "quick") {
     var q = QUICK_PROMPTS.filter(function (x) { return x.id === d.id; })[0];
-    if (q) {
+    if (q && canStartTurn()) {
       resetConversation();
       sendMessage(q.text, q.feature);
     }
@@ -1413,7 +1501,15 @@ function activate(pluginApi) {
     track(api.search.registerProvider({ id: SEARCH_PROVIDER_ID, name: "AI Assistant" }));
     track(api.search.onQuery(SEARCH_PROVIDER_ID, askForTracks));
   }
-  return loadSettings().then(function () {
+  // The app's suggestions don't hold up the view: it draws with the quick
+  // prompts and swaps them in when (if) they arrive.
+  var settingsReady = loadSettings();
+  Promise.all([settingsReady, loadHostPrompts()]).then(function () {
+    if (api && hostPrompts) render();
+  }, function (e) {
+    if (api) api.log("error", "Failed to show the app's suggestions: " + errorText(e));
+  });
+  return settingsReady.then(function () {
     render();
     if (settings.model) refreshModels();
   });
@@ -1426,6 +1522,8 @@ function deactivate() {
   if (turnAbort) turnAbort.abort();
   turnAbort = null;
   turnGen++; // any turn still running is stale now
+  promptPending = false;
+  hostPrompts = null;
   unsubs.forEach(function (u) {
     try {
       u();
